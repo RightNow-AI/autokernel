@@ -20,11 +20,11 @@ inside one page could be loaded as one contiguous tile instead.
 KERNEL_TYPE = "gqa_prefill_attention"
 
 import math
-import os
 
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.interpreter import InterpretedFunction
 
 
 @triton.jit
@@ -116,7 +116,9 @@ def kernel_fn(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor, block_table: to
         kv_len: valid keys per sequence, required with block_table
         sm_scale: softmax scale factor, default 1/sqrt(head_dim)
     """
-    assert (Q.is_cuda and K.is_cuda and V.is_cuda) or os.environ.get("TRITON_INTERPRET") == "1"
+    assert (
+        Q.is_cuda and K.is_cuda and V.is_cuda and (block_table is None or block_table.is_cuda)
+    ) or isinstance(gqa_prefill_attention_kernel, InterpretedFunction)
     Z, H, M_size, D = Q.shape
     assert K.shape == V.shape and K.dim() == 4
     paged = block_table is not None
