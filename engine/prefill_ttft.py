@@ -152,14 +152,38 @@ def judge_leg(leg: str, rec: dict, run: dict) -> dict:
 # A whole run
 # ---------------------------------------------------------------------------
 
+def parse_token_id_range(text: str) -> tuple[int, int]:
+    """Parse '--token-id-range lo,hi' into two integers satisfying 0 <= lo <= hi."""
+    parts = [p.strip() for p in str(text).split(",")]
+    if len(parts) != 2 or not all(parts):
+        raise ValueError("--token-id-range takes two integers lo,hi with 0 <= lo <= hi")
+    try:
+        lo, hi = int(parts[0]), int(parts[1])
+    except ValueError:
+        raise ValueError("--token-id-range takes two integers lo,hi with 0 <= lo <= hi") from None
+    if lo < 0 or lo > hi:
+        raise ValueError("--token-id-range requires 0 <= lo <= hi")
+    return lo, hi
+
+
+def _resolve_api_key_headers(api_key_env: str) -> dict:
+    """Safely read bearer token from environment variable without leaking its value."""
+    if not api_key_env:
+        return {}
+    token = os.environ.get(api_key_env)
+    if token is None or not token.strip():
+        raise ValueError(f"--api-key-env variable {api_key_env!r} is not set or empty")
+    return {"Authorization": f"Bearer {token.strip()}"}
+
+
 def make_prompt(rng: random.Random, n: int, token_range: tuple) -> List[int]:
     return [rng.randint(*token_range) for _ in range(n)]
 
 
 async def measure(args, log, client=None) -> dict:
     url = args.base_url.rstrip("/") + "/v1/completions"
-    headers = {"Authorization": f"Bearer {os.environ[args.api_key_env]}"} if args.api_key_env else {}
-    token_range = tuple(int(v) for v in args.token_id_range.split(","))
+    headers = _resolve_api_key_headers(args.api_key_env)
+    token_range = parse_token_id_range(args.token_id_range)
     rng = random.Random(args.seed)
     legs = LEGS[args.mode]
     own = client is None
@@ -235,6 +259,7 @@ def parse_isls(text: str) -> List[int]:
 def cmd_run(args) -> int:
     try:
         args.isls = parse_isls(args.isl)
+        parse_token_id_range(args.token_id_range)
     except ValueError as exc:
         print(f"ERROR: {exc}")
         return 2
@@ -245,6 +270,16 @@ def cmd_run(args) -> int:
         args.suffix_tokens = 0
     if args.runs < 1 or args.warmup < 0:
         print("ERROR: --runs must be at least 1 and --warmup at least 0")
+        return 2
+    log_path = args.log or (args.out + ".log" if args.out else "prefill-ttft.log")
+    log_norm = os.path.normcase(os.path.realpath(log_path))
+    out_norm = os.path.normcase(os.path.realpath(args.out)) if args.out else None
+    id_norm = os.path.normcase(os.path.realpath(args.identity)) if args.identity else None
+    if out_norm is not None and out_norm == log_norm:
+        print("ERROR: --out and --log must not point to the same path")
+        return 2
+    if id_norm is not None and (id_norm == log_norm or (out_norm is not None and id_norm == out_norm)):
+        print("ERROR: --identity must not conflict with --out or --log")
         return 2
     identity = None
     if args.identity:
@@ -257,7 +292,6 @@ def cmd_run(args) -> int:
     else:
         print("WARNING: no --identity supplied; recording identity: null. Comparisons will refuse it by default.",
               file=sys.stderr)
-    log_path = args.log or (args.out + ".log" if args.out else "prefill-ttft.log")
     legs = LEGS[args.mode]
     plan = {"base_url": args.base_url, **{k: getattr(args, k) for k in PROFILE_FIELDS}, "warmup": args.warmup,
             "label": args.label, "out": args.out, "log": log_path, "identity": identity,
@@ -266,6 +300,11 @@ def cmd_run(args) -> int:
     if args.dry_run:
         print(json.dumps({"dry_run": True, **plan}, indent=2))
         return 0
+    try:
+        _resolve_api_key_headers(args.api_key_env)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 2
     if httpx is None:
         print("ERROR: httpx is not installed (uv sync --extra engine)")
         return 2
@@ -315,7 +354,9 @@ def load(path: str) -> Optional[dict]:
                     return None
                 if s["valid_runs"]:
                     spread = s["ttft_s_spread"]
-                    if (not _positive(s["ttft_s_p50"]) or not isinstance(spread, list) or len(spread) != 2
+                    if (not _positive(s["ttft_s_p50"])
+                            or not _positive(s.get("prefill_tok_s_p50"))
+                            or not isinstance(spread, list) or len(spread) != 2
                             or not all(_positive(v) for v in spread)):
                         return None
         return doc
@@ -406,11 +447,36 @@ def cmd_compare(args) -> int:
     return 0
 
 
+def check_single_identity(doc: dict, args, side: str = "baseline") -> int:
+    """Validate identity for a single-file table run (no candidate arms)."""
+    identity = doc.get("identity")
+    if identity is not None:
+        try:
+            validate_identity(identity)
+        except ValueError as exc:
+            print(f"IDENTITY_INVALID ({side}): {exc}")
+            return 4
+        allowed = {key.strip() for key in args.arm_delta.split(",") if key.strip()}
+        known = flatten_identity(identity).keys()
+        if allowed - known:
+            print("ARM_DELTA_UNKNOWN: " + ", ".join(sorted(allowed - known)))
+            return 4
+        return 0
+    if not args.allow_missing_identity:
+        print(f"IDENTITY_MISSING: {side}; use --allow-missing-identity for UNQUALIFIED output")
+        return 4
+    return 0
+
+
 def cmd_table(args) -> int:
     base = load(args.baseline)
     if base is None:
         print(f"MISSING_ARM: could not read baseline {args.baseline}")
         return 3
+    if not args.candidates:
+        code = check_single_identity(base, args, side="baseline")
+        if code:
+            return code
     rows = []
     for path in args.candidates:
         doc = load(path)

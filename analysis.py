@@ -44,10 +44,13 @@ EXPECTED_COLUMNS = [
 
 def _load_single_tsv(path: str) -> pd.DataFrame | None:
     """Load a single TSV file into a DataFrame. Returns None if missing/empty."""
-    if not os.path.exists(path):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
         return None
 
-    df = pd.read_csv(path, sep='\t')
+    try:
+        df = pd.read_csv(path, sep="\t")
+    except pd.errors.EmptyDataError:
+        return None
     if len(df) == 0:
         return None
 
@@ -55,35 +58,58 @@ def _load_single_tsv(path: str) -> pd.DataFrame | None:
     df.columns = [c.strip().lower() for c in df.columns]
 
     # Convert numeric columns
-    for col in ['experiment', 'throughput_tflops', 'latency_us', 'pct_peak',
-                'speedup_vs_pytorch', 'peak_vram_mb']:
+    for col in ("experiment", "throughput_tflops", "latency_us", "pct_peak",
+                "speedup_vs_pytorch", "peak_vram_mb"):
         if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors='coerce')
+            df[col] = pd.to_numeric(df[col], errors="coerce")
 
     return df
 
 
-def load_results(path: str = "results.tsv") -> pd.DataFrame | None:
+def _norm_realpath(path: str) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+def load_results(
+    path: str = "results.tsv",
+    include_workspace: bool | None = None,
+) -> pd.DataFrame | None:
     """
-    Parse results.tsv into a pandas DataFrame, also merging any TSV files
-    found in workspace/results/ (written by orchestrate.py).
+    Parse results.tsv into a pandas DataFrame, optionally merging unique TSV
+    files found in workspace/results/ (written by orchestrate.py).
+
+    Files are deduplicated by normalized realpath. When *path* points to a
+    custom file rather than the default results.tsv, unrelated workspace TSVs
+    are only merged if *include_workspace* is True.
     Returns None if no data is found.
     """
     frames: list[pd.DataFrame] = []
+    seen_paths: set[str] = set()
 
-    # Load the root results.tsv
+    abs_path = _norm_realpath(path)
     root_df = _load_single_tsv(path)
     if root_df is not None:
         frames.append(root_df)
+        seen_paths.add(abs_path)
 
-    # Also load all TSV files in workspace/results/ (orchestrate.py output)
-    if os.path.isdir(WORKSPACE_RESULTS_DIR):
+    if include_workspace is None:
+        include_workspace = (
+            abs_path == _norm_realpath(RESULTS_PATH)
+            or path == "results.tsv"
+        )
+
+    # Also load all unique TSV files in workspace/results/ (orchestrate.py output)
+    if include_workspace and os.path.isdir(WORKSPACE_RESULTS_DIR):
         for fname in sorted(os.listdir(WORKSPACE_RESULTS_DIR)):
             if fname.endswith(".tsv"):
                 ws_path = os.path.join(WORKSPACE_RESULTS_DIR, fname)
+                ws_real = _norm_realpath(ws_path)
+                if ws_real in seen_paths:
+                    continue
                 ws_df = _load_single_tsv(ws_path)
                 if ws_df is not None:
                     frames.append(ws_df)
+                    seen_paths.add(ws_real)
 
     if not frames:
         return None
@@ -120,34 +146,95 @@ def load_baselines() -> dict | None:
 def classify_row(row) -> str:
     """
     Classify an experiment row (dict or pandas Series) into one of:
-      'kept'   -- correctness PASS and tagged as kept / speedup > 1
-      'failed' -- correctness FAIL or crash
-      'reverted'-- correct but slower (reverted / not kept)
+      'kept'     -- correctness PASS and tagged as kept/baseline (or speedup >= 1 when untagged)
+      'failed'   -- correctness FAIL/CRASH/ERROR/TIMEOUT/OOM or failed tag
+      'reverted' -- correct but reverted / slower when untagged
     """
     raw_correctness = row.get("correctness", "")
-    correctness = str(raw_correctness).upper() if pd.notna(raw_correctness) else ""
-    if correctness in ("FAIL", "CRASH", "ERROR"):
+    correctness = str(raw_correctness).strip().upper() if pd.notna(raw_correctness) else ""
+    raw_tag = row.get("tag", "")
+    tag = str(raw_tag).strip().lower() if pd.notna(raw_tag) else ""
+
+    if (
+        correctness in ("FAIL", "CRASH", "ERROR", "TIMEOUT", "OOM")
+        or tag in ("fail", "failed", "crash", "error", "timeout", "oom")
+    ):
         return "failed"
 
-    # If speedup_vs_pytorch is available and > 1, or if there's no explicit
-    # revert indicator, use speedup to decide
+    # Explicit revert / keep tags take precedence over speedup_vs_pytorch
+    # (a kept/baseline kernel can still have speedup_vs_pytorch < 1.0 early on).
+    if tag in ("revert", "reverted", "discard", "slower", "same"):
+        return "reverted"
+    if tag in ("kept", "keep", "improved", "baseline"):
+        return "kept"
+
+    # Untagged fallback: use speedup_vs_pytorch if numeric
     speedup = row.get("speedup_vs_pytorch", "")
-    raw_tag = row.get("tag", "")
-    tag = str(raw_tag).lower() if pd.notna(raw_tag) else ""
-
-    if tag in ("revert", "reverted", "discard"):
-        return "reverted"
-
-    if isinstance(speedup, (int, float)) and pd.notna(speedup):
-        if float(speedup) >= 1.0:
-            return "kept"
-        return "reverted"
+    if pd.notna(speedup) and speedup != "":
+        try:
+            sp_val = float(str(speedup).strip().rstrip("xX"))
+            if sp_val >= 1.0:
+                return "kept"
+            return "reverted"
+        except (ValueError, TypeError):
+            pass
 
     # Default: if correctness is PASS and we can't tell, treat as kept
     if correctness == "PASS":
         return "kept"
 
     return "reverted"
+
+
+def _classify_frame(df: pd.DataFrame) -> pd.Series:
+    """Classify every row of a DataFrame into a Series aligned with df.index."""
+    return pd.Series(
+        [classify_row(row) for _, row in df.iterrows()],
+        index=df.index,
+        dtype="object",
+    )
+
+
+def compute_frontier(df: pd.DataFrame) -> tuple[list[float], list[float]]:
+    """Compute the running-maximum throughput frontier, excluding failed runs."""
+    points: list[tuple[float, float, str]] = []
+    for i, (_, row) in enumerate(df.iterrows()):
+        cat = classify_row(row)
+        if cat == "failed":
+            continue
+        exp_num = row.get("experiment", i + 1)
+        exp_num = float(i + 1) if pd.isna(exp_num) else float(exp_num)
+        tp = row.get("throughput_tflops", 0.0)
+        tp = 0.0 if pd.isna(tp) else float(tp)
+        points.append((exp_num, tp, cat))
+
+    points.sort(key=lambda item: item[0])
+    frontier_x: list[float] = []
+    frontier_y: list[float] = []
+    running_max = float("-inf")
+    for x, y, cat in points:
+        if cat == "kept":
+            if y > running_max:
+                running_max = y
+            frontier_x.append(x)
+            frontier_y.append(running_max)
+        elif running_max > float("-inf"):
+            frontier_x.append(x)
+            frontier_y.append(running_max)
+    return frontier_x, frontier_y
+
+
+def _get_best_throughput(kt_df: pd.DataFrame, classifications: pd.Series) -> float | None:
+    """Return best positive throughput among kept runs, falling back to non-failed runs."""
+    if "throughput_tflops" not in kt_df.columns:
+        return None
+    for mask in (classifications == "kept", classifications != "failed"):
+        if mask.any():
+            valid = kt_df.loc[mask, "throughput_tflops"].dropna()
+            valid = valid[valid > 0]
+            if len(valid) > 0:
+                return float(valid.max())
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +254,7 @@ def make_progress_plot(df: pd.DataFrame, baselines: dict | None) -> None:
     experiment_nums = []
     throughputs = []
 
-    for i, row in df.iterrows():
+    for i, (_, row) in enumerate(df.iterrows()):
         exp_num = row.get("experiment", i + 1)
         if pd.isna(exp_num):
             exp_num = i + 1
@@ -203,16 +290,9 @@ def make_progress_plot(df: pd.DataFrame, baselines: dict | None) -> None:
         ax.scatter(xs_kept, ys_kept, c="#2ecc71", s=50, alpha=0.85,
                    label="Kept (improved)", zorder=4, edgecolors="none")
 
-    # Running maximum line (research frontier) -- based on kept experiments
-    if experiment_nums:
-        sorted_pairs = sorted(zip(experiment_nums, throughputs))
-        frontier_x, frontier_y = [], []
-        running_max = float("-inf")
-        for x, y in sorted_pairs:
-            if y > running_max:
-                running_max = y
-            frontier_x.append(x)
-            frontier_y.append(running_max)
+    # Running maximum line (research frontier) -- excludes failed experiments
+    frontier_x, frontier_y = compute_frontier(df)
+    if frontier_x:
         ax.plot(frontier_x, frontier_y, color="#27ae60", linewidth=2, alpha=0.8,
                 label="Research frontier", zorder=2)
 
@@ -259,14 +339,17 @@ def make_progress_plot(df: pd.DataFrame, baselines: dict | None) -> None:
 
 def _get_baseline_throughput(df: pd.DataFrame, baselines: dict | None) -> float | None:
     """
-    Determine baseline throughput from the first row in results or from
-    baselines.json.
+    Determine baseline throughput from the first non-failed row in results or
+    from baselines.json.
     """
-    # Try first row
+    # Try first non-failed row with positive throughput
     if df is not None and len(df) > 0 and "throughput_tflops" in df.columns:
-        first_tp = df.iloc[0]["throughput_tflops"]
-        if pd.notna(first_tp) and float(first_tp) > 0:
-            return float(first_tp)
+        for _, row in df.iterrows():
+            if classify_row(row) == "failed":
+                continue
+            tp = row.get("throughput_tflops")
+            if pd.notna(tp) and float(tp) > 0:
+                return float(tp)
 
     # Fallback: baselines.json -- pick the best throughput across configs
     if baselines:
@@ -306,20 +389,17 @@ def print_terminal_summary(df: pd.DataFrame, baselines: dict | None) -> None:
 
         # Classify
         n_total = len(kt_df)
-        classifications = kt_df.apply(classify_row, axis=1)
-        n_kept = (classifications == "kept").sum()
-        n_failed = (classifications == "failed").sum()
-        n_reverted = (classifications == "reverted").sum()
+        classifications = _classify_frame(kt_df)
+        n_kept = int((classifications == "kept").sum())
+        n_failed = int((classifications == "failed").sum())
+        n_reverted = int((classifications == "reverted").sum())
 
         keep_rate = (n_kept / n_total * 100) if n_total > 0 else 0
         crash_rate = (n_failed / n_total * 100) if n_total > 0 else 0
 
-        # Throughput stats
-        valid_tps = kt_df["throughput_tflops"].dropna()
-        valid_tps = valid_tps[valid_tps > 0]
-
+        # Throughput stats (exclude failed runs)
         baseline_tp = _get_baseline_throughput(kt_df, baselines)
-        best_tp = float(valid_tps.max()) if len(valid_tps) > 0 else None
+        best_tp = _get_best_throughput(kt_df, classifications)
 
         if baseline_tp:
             print(f"  Baseline throughput:    {baseline_tp:.2f} TFLOPS")
@@ -389,7 +469,7 @@ def generate_report(df: pd.DataFrame, baselines: dict | None) -> None:
 
     for kt in kernel_types:
         kt_df = df[df["kernel_type"].fillna("unknown") == kt] if "kernel_type" in df.columns else df
-        classifications = kt_df.apply(classify_row, axis=1)
+        classifications = _classify_frame(kt_df)
 
         lines.append(f"## Kernel: {kt}")
         lines.append("")
@@ -401,9 +481,7 @@ def generate_report(df: pd.DataFrame, baselines: dict | None) -> None:
         n_reverted = int((classifications == "reverted").sum())
 
         baseline_tp = _get_baseline_throughput(kt_df, baselines)
-        valid_tps = kt_df["throughput_tflops"].dropna()
-        valid_tps = valid_tps[valid_tps > 0]
-        best_tp = float(valid_tps.max()) if len(valid_tps) > 0 else None
+        best_tp = _get_best_throughput(kt_df, classifications)
 
         lines.append("### Summary")
         lines.append("")
@@ -545,7 +623,7 @@ def _generate_suggestions(
     # Plateau detection: if last N experiments were all reverted
     last_5 = df.tail(5)
     if len(last_5) >= 5:
-        last_5_cats = last_5.apply(classify_row, axis=1)
+        last_5_cats = _classify_frame(last_5)
         if all(c in ("reverted", "failed") for c in last_5_cats):
             suggestions.append(
                 "Last 5 experiments were all reverted or failed -- possible plateau. "
@@ -555,7 +633,7 @@ def _generate_suggestions(
 
     # Memory observations
     if "peak_vram_mb" in df.columns:
-        classifications = df.apply(classify_row, axis=1)
+        classifications = _classify_frame(df)
         kept_vrams = df.loc[classifications == "kept", "peak_vram_mb"].dropna()
         kept_vrams = kept_vrams[kept_vrams > 0]
         if len(kept_vrams) > 0 and float(kept_vrams.max()) > 10000:
