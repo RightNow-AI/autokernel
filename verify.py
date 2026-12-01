@@ -24,9 +24,11 @@ import importlib.util
 import inspect
 import json
 import os
+import re
 import sys
 import time
 import traceback
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -64,7 +66,7 @@ class KernelReplacement:
     """Describes a single kernel replacement: what to replace and with what."""
     kernel_type: str          # e.g. "matmul", "layernorm", "rmsnorm"
     rank: int                 # priority rank from profiling
-    speedup: float            # individual kernel speedup
+    speedup: Optional[float]  # individual kernel speedup (may be None)
     optimized_path: str       # path to optimized kernel .py file
     module_fn: Optional[Callable] = None  # loaded kernel function
 
@@ -199,32 +201,151 @@ def load_model(args) -> nn.Module:
 # 2. Input Generation
 # ---------------------------------------------------------------------------
 
+def _split_name_tokens(name: str) -> List[str]:
+    """Split a dotted/underscored/camelCase module path into lowercase tokens."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    return [tok for tok in re.split(r"[^a-z0-9]+", spaced.lower()) if tok]
+
+
+def _is_aux_embedding_name(name: str) -> bool:
+    """Return True for auxiliary embeddings (position, token-type, segment, timestep)."""
+    tokens = set(_split_name_tokens(name))
+    lower = name.lower()
+    if any(
+        tok in tokens
+        for tok in ("pos", "position", "positions", "wpe", "segment", "segments", "timestep", "timesteps")
+    ):
+        return True
+    if any(
+        pat in lower
+        for pat in ("token_type", "tokentype", "type_embed", "type_emb", "pos_emb", "posemb", "position_emb")
+    ):
+        return True
+    return False
+
+
+def _is_preferred_embedding_name(name: str) -> bool:
+    """Return True for canonical token/word embedding attribute names."""
+    tokens = set(_split_name_tokens(name))
+    lower = name.lower()
+    if any(tok in tokens for tok in ("word", "words", "tok", "token", "tokens", "wte", "vocab", "shared")):
+        return True
+    if any(pat in lower for pat in ("embed_tokens", "word_emb", "tok_emb")):
+        return True
+    return False
+
+
+def _infer_vocab_size(model: nn.Module, default: int = 32000) -> int:
+    """Infer token vocabulary size from a model's real token nn.Embedding layer."""
+    get_input_emb = getattr(model, "get_input_embeddings", None)
+    if callable(get_input_emb):
+        try:
+            emb = get_input_emb()
+            if isinstance(emb, nn.Embedding) and emb.num_embeddings > 0:
+                return int(emb.num_embeddings)
+        except Exception:
+            pass
+
+    all_embeds: List[Tuple[str, nn.Embedding]] = [
+        (name, mod)
+        for name, mod in model.named_modules()
+        if isinstance(mod, nn.Embedding) and mod.num_embeddings > 0
+    ]
+    if all_embeds:
+        non_aux = [
+            (name, mod)
+            for name, mod in all_embeds
+            if not _is_aux_embedding_name(name)
+        ]
+        candidates = non_aux or all_embeds
+        for name, mod in candidates:
+            if _is_preferred_embedding_name(name):
+                return int(mod.num_embeddings)
+        return int(candidates[0][1].num_embeddings)
+
+    cfg = getattr(model, "config", None)
+    cfg_vocab = getattr(cfg, "vocab_size", None)
+    if isinstance(cfg_vocab, int) and cfg_vocab > 0:
+        return cfg_vocab
+
+    return default
+
+
+def _accepts_explicit_kwarg(model: nn.Module, kwarg: str) -> bool:
+    """Return True if model.forward explicitly declares `kwarg` as a keyword parameter."""
+    try:
+        sig = inspect.signature(model.forward)
+    except (ValueError, TypeError):
+        return False
+    param = sig.parameters.get(kwarg)
+    if param is None:
+        return False
+    return param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _is_language_model(model: nn.Module) -> bool:
+    """Structurally detect whether the model expects integer token IDs.
+
+    Unified with profile.py: checks forward() signature, get_input_embeddings(),
+    and recursively walks submodules without class-name substring traps.
+    """
+    try:
+        sig = inspect.signature(model.forward)
+        params = sig.parameters
+        if "input_ids" in params:
+            return True
+        first_param = next(iter(params.values()), None)
+        if first_param is not None and first_param.name in ("pixel_values", "images", "image", "img"):
+            return False
+    except (ValueError, TypeError):
+        pass
+
+    get_input_emb = getattr(model, "get_input_embeddings", None)
+    if callable(get_input_emb):
+        try:
+            emb = get_input_emb()
+            if isinstance(emb, nn.Embedding):
+                return True
+        except Exception:
+            pass
+
+    for name, mod in model.named_modules():
+        if mod is model:
+            continue
+        if isinstance(mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.Linear)):
+            return False
+        if isinstance(mod, nn.Embedding):
+            if _is_aux_embedding_name(name):
+                continue
+            return True
+
+    return False
+
+
 def generate_sample_input(
     input_shape: str,
     dtype: torch.dtype,
     device: str = "cuda",
     seed: int = 42,
+    vocab_size: int = 32000,
 ) -> torch.Tensor:
     """Generate a sample input tensor from a shape string like '1,2048'."""
     dims = [int(d.strip()) for d in input_shape.split(",")]
     torch.manual_seed(seed)
 
     if dtype in (torch.int32, torch.int64, torch.long):
-        # For language models, generate token IDs (assume vocab size ~32000)
-        return torch.randint(0, 32000, dims, device=device, dtype=dtype)
+        # For language models, generate token IDs within the model's vocabulary
+        return torch.randint(0, max(1, vocab_size), dims, device=device, dtype=dtype)
     else:
         return torch.randn(dims, device=device, dtype=dtype)
 
 
 def infer_input_type(model: nn.Module) -> str:
-    """Try to determine if the model expects integer token IDs or float tensors."""
-    # Check if model has an embedding layer as the first module
-    for name, child in model.named_children():
-        if isinstance(child, nn.Embedding):
-            return "token_ids"
-        if isinstance(child, (nn.Linear, nn.Conv2d)):
-            return "float"
-    return "float"
+    """Determine if the model expects integer token IDs or float tensors."""
+    return "token_ids" if _is_language_model(model) else "float"
 
 
 def make_model_input(
@@ -237,14 +358,14 @@ def make_model_input(
     input_type = infer_input_type(model)
 
     if input_type == "token_ids":
-        # Language model: expects integer input_ids
+        # Language model: expects integer input_ids within actual embedding vocab range
         dims = [int(d.strip()) for d in input_shape.split(",")]
+        vocab_size = _infer_vocab_size(model)
         torch.manual_seed(42)
-        input_ids = torch.randint(0, 32000, dims, device=device, dtype=torch.long)
+        input_ids = torch.randint(0, vocab_size, dims, device=device, dtype=torch.long)
 
-        # Check if model accepts input_ids keyword
-        sig = inspect.signature(model.forward)
-        if "input_ids" in sig.parameters:
+        # Pass as keyword only when forward() explicitly accepts input_ids
+        if _accepts_explicit_kwarg(model, "input_ids"):
             return {"input_ids": input_ids}
         return input_ids
     else:
@@ -332,7 +453,10 @@ def discover_optimized_kernels() -> List[KernelReplacement]:
         for k in state["kernels"]:
             ktype = k.get("op_type", k.get("type", "unknown"))
             rank = k.get("rank", 0)
-            speedup = k.get("speedup", k.get("best_speedup", 1.0))
+            raw_speedup = k.get("speedup")
+            if raw_speedup is None:
+                raw_speedup = k.get("best_speedup")
+            speedup = float(raw_speedup) if raw_speedup is not None else 0.0
             # optimized_path is not written by orchestrate.py, so derive it
             # from the kernel file path if available
             opt_path = k.get("optimized_path", "")
@@ -405,34 +529,167 @@ def load_kernel_module(path: str) -> Any:
     return mod
 
 
-class _LinearWrapper(nn.Module):
-    """Wraps nn.Linear to use an optimized matmul kernel_fn."""
+def _is_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
 
-    def __init__(self, original: nn.Linear, kernel_fn: Callable):
+
+class _WeightCacheBudget:
+    """Tracks VRAM budget for cached transposed weights across _LinearWrapper layers."""
+
+    DEFAULT_CPU_BUDGET_BYTES = 256 * 1024 * 1024  # 256 MiB fallback for CPU/offline runs
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max(0, int(max_bytes))
+        self.used_bytes = 0
+        self.exhausted = False
+        self._wrappers: "weakref.WeakSet[_LinearWrapper]" = weakref.WeakSet()
+
+    @classmethod
+    def for_device(
+        cls,
+        device: torch.device,
+        max_bytes: Optional[int] = None,
+    ) -> "_WeightCacheBudget":
+        if max_bytes is not None:
+            return cls(max_bytes)
+        if device.type == "cuda" and torch.cuda.is_available():
+            try:
+                free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+                reserve = min(512 * 1024 * 1024, int(total_bytes * 0.15))
+                budget = max(0, int((free_bytes - reserve) * 0.5))
+                return cls(budget)
+            except Exception:
+                return cls(0)
+        return cls(cls.DEFAULT_CPU_BUDGET_BYTES)
+
+    def try_reserve(self, nbytes: int) -> bool:
+        if self.exhausted or nbytes <= 0 or (self.used_bytes + nbytes) > self.max_bytes:
+            return False
+        self.used_bytes += nbytes
+        return True
+
+    def release(self, nbytes: int) -> None:
+        if nbytes > 0:
+            self.used_bytes = max(0, self.used_bytes - nbytes)
+
+    def register(self, wrapper: "_LinearWrapper") -> None:
+        self._wrappers.add(wrapper)
+
+    def evict_all(self, disable: bool = False) -> None:
+        if disable:
+            self.exhausted = True
+        wrappers = list(self._wrappers)
+        self._wrappers.clear()
+        for w in wrappers:
+            w.clear_cache()
+        self.used_bytes = 0
+
+
+class _LinearWrapper(nn.Module):
+    """Wraps nn.Linear to use an optimized matmul kernel_fn with VRAM-budgeted weight_t caching."""
+
+    def __init__(
+        self,
+        original: nn.Linear,
+        kernel_fn: Callable,
+        cache_budget: Optional[_WeightCacheBudget] = None,
+    ):
         super().__init__()
         self.original = original
         self.kernel_fn = kernel_fn
         self.weight = original.weight
         self.bias = original.bias
+        # Do NOT pre-allocate transposed weights in __init__ (would double VRAM on 7B+ models).
+        self._cache_budget = cache_budget
+        self._weight_t: Optional[torch.Tensor] = None
+        self._cached_bytes: int = 0
+        self._weight_version: Optional[int] = None
+        self._weight_meta: Optional[Tuple[int, Tuple[int, ...], torch.dtype, torch.device]] = None
+        self._caching_disabled: bool = False
+
+    def clear_cache(self) -> None:
+        if self._weight_t is not None:
+            self._weight_t = None
+        if self._cached_bytes > 0 and self._cache_budget is not None:
+            self._cache_budget.release(self._cached_bytes)
+        self._cached_bytes = 0
+        self._weight_version = None
+        self._weight_meta = None
+
+    def _get_budget(self) -> _WeightCacheBudget:
+        if self._cache_budget is None:
+            self._cache_budget = _WeightCacheBudget.for_device(self.weight.device)
+        return self._cache_budget
+
+    def _get_weight_t(self) -> torch.Tensor:
+        meta = (
+            self.weight.data_ptr(),
+            tuple(self.weight.shape),
+            self.weight.dtype,
+            self.weight.device,
+        )
+        if (
+            self._weight_t is not None
+            and self._weight_version == self.weight._version
+            and self._weight_meta == meta
+        ):
+            return self._weight_t
+
+        if self._weight_t is not None:
+            self.clear_cache()
+
+        needed_bytes = self.weight.numel() * self.weight.element_size()
+        budget = self._get_budget()
+        if not self._caching_disabled and budget.try_reserve(needed_bytes):
+            oom_hit = False
+            try:
+                weight_t = self.weight.detach().t().contiguous()
+            except Exception as exc:
+                budget.release(needed_bytes)
+                if _is_oom_error(exc):
+                    if exc.__traceback__ is not None:
+                        traceback.clear_frames(exc.__traceback__)
+                    oom_hit = True
+                else:
+                    raise
+            if not oom_hit:
+                self._weight_t = weight_t
+                self._cached_bytes = needed_bytes
+                self._weight_version = self.weight._version
+                self._weight_meta = meta
+                budget.register(self)
+                return weight_t
+            self._caching_disabled = True
+            budget.evict_all(disable=True)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        # Over VRAM budget (or caching disabled after OOM): compute on the fly
+        return self.weight.detach().t().contiguous()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Reshape to 2D for kernel_fn, then reshape back
         orig_shape = x.shape
-        if x.dim() > 2:
+        if x.dim() == 1:
+            x_2d = x.unsqueeze(0)
+        elif x.dim() > 2:
             x_2d = x.reshape(-1, x.shape[-1])
         else:
             x_2d = x
 
         # kernel_fn expects (A, B) where A @ B = C
         # For nn.Linear: output = input @ weight.T + bias
-        # So we call kernel_fn(input, weight.T)
-        weight_t = self.weight.t().contiguous()
+        weight_t = self._get_weight_t()
         out = self.kernel_fn(x_2d, weight_t)
 
         if self.bias is not None:
             out = out + self.bias
 
-        if len(orig_shape) > 2:
+        if len(orig_shape) == 1:
+            out = out.squeeze(0)
+        elif len(orig_shape) > 2:
             out = out.reshape(*orig_shape[:-1], out.shape[-1])
 
         return out
@@ -476,35 +733,66 @@ class _LayerNormWrapper(nn.Module):
 
 
 class _RMSNormWrapper(nn.Module):
-    """Wraps RMSNorm-like modules to use an optimized kernel_fn."""
+    """Wraps torch.nn.RMSNorm and custom RMSNorm modules to use an optimized kernel_fn."""
 
     def __init__(self, original: nn.Module, kernel_fn: Callable):
         super().__init__()
         self.original = original
         self.kernel_fn = kernel_fn
-        # RMSNorm typically has a 'weight' attribute
+        # nn.RMSNorm may have weight=None (elementwise_affine=False) and eps=None
         self.weight = getattr(original, "weight", None)
         self.eps = getattr(original, "eps", 1e-6)
+        self.normalized_shape = getattr(original, "normalized_shape", None)
+        self._ones_cache: Optional[torch.Tensor] = None
+        self._ones_cache_key: Optional[Tuple[int, torch.device, torch.dtype]] = None
+
+    def _get_weight(self, x_2d: torch.Tensor) -> torch.Tensor:
+        if self.weight is not None:
+            return self.weight
+        key = (x_2d.shape[-1], x_2d.device, x_2d.dtype)
+        if self._ones_cache is None or self._ones_cache_key != key:
+            self._ones_cache = torch.ones(
+                x_2d.shape[-1], device=x_2d.device, dtype=x_2d.dtype
+            )
+            self._ones_cache_key = key
+        return self._ones_cache
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if isinstance(self.normalized_shape, (tuple, list)) and len(self.normalized_shape) != 1:
+            return self.original(x)
+
         orig_shape = x.shape
-        if x.dim() > 2:
+        if x.dim() == 1:
+            x_2d = x.unsqueeze(0)
+        elif x.dim() > 2:
             x_2d = x.reshape(-1, x.shape[-1])
         else:
             x_2d = x
 
-        if self.weight is not None:
-            try:
-                out = self.kernel_fn(x_2d, self.weight, self.eps)
-            except TypeError:
-                out = self.kernel_fn(x_2d, self.weight)
-        else:
-            out = self.kernel_fn(x_2d)
+        # Match torch.nn.RMSNorm default eps semantics: finfo of promoted compute dtype
+        # (at least float32, avoiding fp16/bf16 finfo.eps 65,536x error).
+        eps = (
+            self.eps
+            if self.eps is not None
+            else torch.finfo(torch.promote_types(x_2d.dtype, torch.float32)).eps
+        )
+        weight = self._get_weight(x_2d)
 
-        if len(orig_shape) > 2:
+        try:
+            out = self.kernel_fn(x_2d, weight, eps)
+        except TypeError:
+            try:
+                out = self.kernel_fn(x_2d, weight)
+            except TypeError:
+                out = self.kernel_fn(x_2d)
+
+        if len(orig_shape) != 2:
             out = out.reshape(orig_shape)
 
         return out
+
+
+_WRAPPER_TYPES = (_LinearWrapper, _LayerNormWrapper, _RMSNormWrapper)
 
 
 class OptimizedModelContext:
@@ -516,43 +804,89 @@ class OptimizedModelContext:
             output = patched_model(input)
     """
 
-    def __init__(self, model: nn.Module, replacements: List[KernelReplacement]):
+    def __init__(
+        self,
+        model: nn.Module,
+        replacements: List[KernelReplacement],
+        weight_cache_budget_bytes: Optional[int] = None,
+    ):
         self.model = model
         self.replacements = replacements
+        self.weight_cache_budget_bytes = weight_cache_budget_bytes
         self._original_modules: Dict[str, nn.Module] = {}
         self._applied: List[str] = []
+        self._weight_cache_budgets: Dict[torch.device, _WeightCacheBudget] = {}
 
-    def __enter__(self) -> nn.Module:
-        for repl in self.replacements:
-            try:
-                kernel_mod = load_kernel_module(repl.optimized_path)
-                if not hasattr(kernel_mod, "kernel_fn"):
-                    print(f"  WARNING: {repl.optimized_path} has no kernel_fn, skipping")
-                    continue
-                repl.module_fn = kernel_mod.kernel_fn
-            except Exception as e:
-                print(f"  WARNING: Failed to load {repl.optimized_path}: {e}")
-                continue
+    def _set_module_by_name(self, name: str, module: nn.Module) -> None:
+        parts = name.split(".")
+        parent = self.model
+        for p in parts[:-1]:
+            parent = getattr(parent, p)
+        setattr(parent, parts[-1], module)
 
-            replaced = self._apply_replacement(repl)
-            if replaced > 0:
-                self._applied.append(
-                    f"  {repl.kernel_type} (rank {repl.rank}): "
-                    f"{repl.speedup:.1f}x -> {repl.optimized_path}"
-                )
-
-        return self.model
-
-    def __exit__(self, *exc):
-        # Restore all original modules
-        for name, original in self._original_modules.items():
-            parts = name.split(".")
-            parent = self.model
-            for p in parts[:-1]:
-                parent = getattr(parent, p)
-            setattr(parent, parts[-1], original)
+    def _restore(self) -> None:
+        for budget in self._weight_cache_budgets.values():
+            budget.evict_all()
+        self._weight_cache_budgets.clear()
+        for name, original in reversed(list(self._original_modules.items())):
+            self._set_module_by_name(name, original)
         self._original_modules.clear()
         self._applied.clear()
+
+    def _iter_unwrapped_modules(self) -> List[Tuple[str, nn.Module]]:
+        """Walk module tree without entering wrapper submodules (prevents double-wrapping .original)."""
+        result: List[Tuple[str, nn.Module]] = []
+
+        def _walk(mod: nn.Module, prefix: str) -> None:
+            for child_name, child in mod.named_children():
+                if child is None:
+                    continue
+                full_name = f"{prefix}.{child_name}" if prefix else child_name
+                if isinstance(child, _WRAPPER_TYPES):
+                    continue
+                result.append((full_name, child))
+                _walk(child, full_name)
+
+        _walk(self.model, "")
+        return result
+
+    def _get_weight_cache_budget(self, device: torch.device) -> _WeightCacheBudget:
+        budget = self._weight_cache_budgets.get(device)
+        if budget is None:
+            budget = _WeightCacheBudget.for_device(device, self.weight_cache_budget_bytes)
+            self._weight_cache_budgets[device] = budget
+        return budget
+
+    def __enter__(self) -> nn.Module:
+        try:
+            for repl in self.replacements:
+                if repl.module_fn is None:
+                    try:
+                        kernel_mod = load_kernel_module(repl.optimized_path)
+                        if not hasattr(kernel_mod, "kernel_fn"):
+                            print(f"  WARNING: {repl.optimized_path} has no kernel_fn, skipping")
+                            continue
+                        repl.module_fn = kernel_mod.kernel_fn
+                    except Exception as e:
+                        print(f"  WARNING: Failed to load {repl.optimized_path}: {e}")
+                        continue
+
+                replaced = self._apply_replacement(repl)
+                if replaced > 0:
+                    sp = repl.speedup if repl.speedup is not None else 0.0
+                    self._applied.append(
+                        f"  {repl.kernel_type} (rank {repl.rank}): "
+                        f"{sp:.1f}x -> {repl.optimized_path}"
+                    )
+
+            return self.model
+        except BaseException:
+            # Roll back any layers already replaced before propagating the exception
+            self._restore()
+            raise
+
+    def __exit__(self, *exc):
+        self._restore()
 
     def _apply_replacement(self, repl: KernelReplacement) -> int:
         """
@@ -575,49 +909,41 @@ class OptimizedModelContext:
     def _replace_linear_modules(self, repl: KernelReplacement) -> int:
         """Replace all nn.Linear modules with optimized matmul wrapper."""
         count = 0
-        for name, module in list(self.model.named_modules()):
+        for name, module in self._iter_unwrapped_modules():
             if isinstance(module, nn.Linear):
-                # Save original
+                budget = self._get_weight_cache_budget(module.weight.device)
+                wrapper = _LinearWrapper(module, repl.module_fn, cache_budget=budget)
+                self._set_module_by_name(name, wrapper)
                 self._original_modules[name] = module
-                # Create wrapper
-                wrapper = _LinearWrapper(module, repl.module_fn)
-                # Install wrapper
-                parts = name.split(".")
-                parent = self.model
-                for p in parts[:-1]:
-                    parent = getattr(parent, p)
-                setattr(parent, parts[-1], wrapper)
                 count += 1
         return count
 
     def _replace_layernorm_modules(self, repl: KernelReplacement) -> int:
         """Replace all nn.LayerNorm modules with optimized wrapper."""
         count = 0
-        for name, module in list(self.model.named_modules()):
+        for name, module in self._iter_unwrapped_modules():
             if isinstance(module, nn.LayerNorm):
-                self._original_modules[name] = module
                 wrapper = _LayerNormWrapper(module, repl.module_fn)
-                parts = name.split(".")
-                parent = self.model
-                for p in parts[:-1]:
-                    parent = getattr(parent, p)
-                setattr(parent, parts[-1], wrapper)
+                self._set_module_by_name(name, wrapper)
+                self._original_modules[name] = module
                 count += 1
         return count
 
     def _replace_rmsnorm_modules(self, repl: KernelReplacement) -> int:
         """
-        Replace RMSNorm modules. Since there is no standard nn.RMSNorm,
-        we look for common class names and attributes.
+        Replace torch.nn.RMSNorm (single trailing dim) and custom RMSNorm modules.
         """
         count = 0
+        rmsnorm_cls = getattr(nn, "RMSNorm", None)
         rmsnorm_names = {"RMSNorm", "LlamaRMSNorm", "T5LayerNorm", "GemmaRMSNorm"}
 
-        for name, module in list(self.model.named_modules()):
+        for name, module in self._iter_unwrapped_modules():
             cls_name = type(module).__name__
-            # Match by class name or by having 'weight' but no 'bias' and a norm-like name
+            is_builtin_rmsnorm = rmsnorm_cls is not None and isinstance(module, rmsnorm_cls)
+            # Match torch.nn.RMSNorm, known class names, or norm-like modules with weight & eps and no bias
             is_rmsnorm = (
-                cls_name in rmsnorm_names
+                is_builtin_rmsnorm
+                or cls_name in rmsnorm_names
                 or (hasattr(module, "weight")
                     and hasattr(module, "eps")
                     and not hasattr(module, "bias")
@@ -626,13 +952,12 @@ class OptimizedModelContext:
             )
 
             if is_rmsnorm:
-                self._original_modules[name] = module
+                norm_shape = getattr(module, "normalized_shape", None)
+                if isinstance(norm_shape, (tuple, list)) and len(norm_shape) != 1:
+                    continue
                 wrapper = _RMSNormWrapper(module, repl.module_fn)
-                parts = name.split(".")
-                parent = self.model
-                for p in parts[:-1]:
-                    parent = getattr(parent, p)
-                setattr(parent, parts[-1], wrapper)
+                self._set_module_by_name(name, wrapper)
+                self._original_modules[name] = module
                 count += 1
         return count
 
@@ -854,8 +1179,9 @@ def format_report(result: VerificationResult, diagnose_results: Optional[List] =
     if result.kernels_replaced:
         lines.append("Kernels replaced:")
         for k in result.kernels_replaced:
+            sp = k["speedup"] if k.get("speedup") is not None else 0.0
             lines.append(f"  {k['type']} (rank {k['rank']}): "
-                         f"{k['speedup']:.1f}x -> {k['path']}")
+                         f"{sp:.1f}x -> {k['path']}")
     else:
         lines.append("Kernels replaced: none")
     lines.append(f"Output shape: {result.opt_output_shape}")
@@ -873,11 +1199,12 @@ def format_report(result: VerificationResult, diagnose_results: Optional[List] =
         lines.append("WARNING: Inf detected in optimized output")
 
     # Summary
+    e2e_speedup = result.end_to_end_speedup if result.end_to_end_speedup is not None else 0.0
     lines.append("")
     lines.append("--- Summary ---")
     lines.append(f"original_latency_ms: {result.ref_latency_ms:.1f}")
     lines.append(f"optimized_latency_ms: {result.opt_latency_ms:.1f}")
-    lines.append(f"end_to_end_speedup: {result.end_to_end_speedup:.2f}x")
+    lines.append(f"end_to_end_speedup: {e2e_speedup:.2f}x")
     lines.append(f"kernels_replaced: {len(result.kernels_replaced)}")
 
     # Diagnosis
@@ -923,7 +1250,9 @@ def save_verification_json(result: VerificationResult, path: str) -> None:
         "summary": {
             "original_latency_ms": round(result.ref_latency_ms, 2),
             "optimized_latency_ms": round(result.opt_latency_ms, 2),
-            "end_to_end_speedup": round(result.end_to_end_speedup, 3),
+            "end_to_end_speedup": round(
+                result.end_to_end_speedup if result.end_to_end_speedup is not None else 0.0, 3
+            ),
             "kernels_replaced": len(result.kernels_replaced),
         },
     }
@@ -1074,7 +1403,8 @@ def main() -> None:
 
     print(f"  Found {len(replacements)} optimized kernel(s):")
     for r in replacements:
-        print(f"    {r.kernel_type} (rank {r.rank}): speedup={r.speedup:.1f}x -> {r.optimized_path}")
+        sp = r.speedup if r.speedup is not None else 0.0
+        print(f"    {r.kernel_type} (rank {r.rank}): speedup={sp:.1f}x -> {r.optimized_path}")
     print()
 
     # -----------------------------------------------------------------------
@@ -1215,7 +1545,7 @@ def main() -> None:
             {
                 "type": r.kernel_type,
                 "rank": r.rank,
-                "speedup": r.speedup,
+                "speedup": r.speedup if r.speedup is not None else 0.0,
                 "path": r.optimized_path,
             }
             for r in replacements
