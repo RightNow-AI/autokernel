@@ -13,6 +13,7 @@ Output: profile_report.json in workspace/ directory
 from __future__ import annotations
 
 import argparse
+import gc
 import importlib
 import importlib.util
 import inspect
@@ -323,32 +324,127 @@ def load_model(args: argparse.Namespace) -> Tuple[nn.Module, str]:
 # Input generation
 # ---------------------------------------------------------------------------
 
-def _is_language_model(model: nn.Module) -> bool:
-    """Heuristic: does the model expect input_ids (integer tokens)?"""
-    # Check common class names
-    cls_name = type(model).__name__.lower()
-    lm_indicators = [
-        "causal", "lm", "gpt", "llama", "bert", "t5", "opt", "falcon",
-        "mistral", "gemma", "phi", "qwen", "codegen", "bloom", "mpt",
-        "seq2seq",
-    ]
-    if any(ind in cls_name for ind in lm_indicators):
+def _split_name_tokens(name: str) -> List[str]:
+    """Split a dotted/underscored/camelCase module path into lowercase tokens."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    return [tok for tok in re.split(r"[^a-z0-9]+", spaced.lower()) if tok]
+
+
+def _is_aux_embedding_name(name: str) -> bool:
+    """Return True for auxiliary embeddings (position, token-type, segment, timestep)."""
+    tokens = set(_split_name_tokens(name))
+    lower = name.lower()
+    if any(
+        tok in tokens
+        for tok in ("pos", "position", "positions", "wpe", "segment", "segments", "timestep", "timesteps")
+    ):
         return True
+    if any(
+        pat in lower
+        for pat in ("token_type", "tokentype", "type_embed", "type_emb", "pos_emb", "posemb", "position_emb")
+    ):
+        return True
+    return False
 
-    # Check if model has an embedding layer as first child
-    for name, child in model.named_children():
-        child_name = type(child).__name__.lower()
-        if "embed" in name.lower() or "embedding" in child_name:
-            return True
-        break  # only check first child
 
-    # Check forward signature for 'input_ids'
+def _is_preferred_embedding_name(name: str) -> bool:
+    """Return True for canonical token/word embedding attribute names."""
+    tokens = set(_split_name_tokens(name))
+    lower = name.lower()
+    if any(tok in tokens for tok in ("word", "words", "tok", "token", "tokens", "wte", "vocab", "shared")):
+        return True
+    if any(pat in lower for pat in ("embed_tokens", "word_emb", "tok_emb")):
+        return True
+    return False
+
+
+def _infer_vocab_size(model: nn.Module, default: int = 32000) -> int:
+    """Infer token vocabulary size from a model's real token nn.Embedding layer."""
+    get_input_emb = getattr(model, "get_input_embeddings", None)
+    if callable(get_input_emb):
+        try:
+            emb = get_input_emb()
+            if isinstance(emb, nn.Embedding) and emb.num_embeddings > 0:
+                return int(emb.num_embeddings)
+        except Exception:
+            pass
+
+    all_embeds: List[Tuple[str, nn.Embedding]] = [
+        (name, mod)
+        for name, mod in model.named_modules()
+        if isinstance(mod, nn.Embedding) and mod.num_embeddings > 0
+    ]
+    if all_embeds:
+        non_aux = [
+            (name, mod)
+            for name, mod in all_embeds
+            if not _is_aux_embedding_name(name)
+        ]
+        candidates = non_aux or all_embeds
+        for name, mod in candidates:
+            if _is_preferred_embedding_name(name):
+                return int(mod.num_embeddings)
+        return int(candidates[0][1].num_embeddings)
+
+    cfg = getattr(model, "config", None)
+    cfg_vocab = getattr(cfg, "vocab_size", None)
+    if isinstance(cfg_vocab, int) and cfg_vocab > 0:
+        return cfg_vocab
+
+    return default
+
+
+def _accepts_explicit_kwarg(model: nn.Module, kwarg: str) -> bool:
+    """Return True if model.forward explicitly declares `kwarg` as a keyword parameter."""
     try:
         sig = inspect.signature(model.forward)
-        if "input_ids" in sig.parameters:
+    except (ValueError, TypeError):
+        return False
+    param = sig.parameters.get(kwarg)
+    if param is None:
+        return False
+    return param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _is_language_model(model: nn.Module) -> bool:
+    """Structurally detect whether the model expects integer token IDs.
+
+    Unified with verify.py: checks forward() signature, get_input_embeddings(),
+    and recursively walks submodules so wrapped LMs are detected without falling
+    into class-name substring traps (e.g. 't5' in ResNet50, 'lm' in SmallMLP).
+    """
+    try:
+        sig = inspect.signature(model.forward)
+        params = sig.parameters
+        if "input_ids" in params:
             return True
+        first_param = next(iter(params.values()), None)
+        if first_param is not None and first_param.name in ("pixel_values", "images", "image", "img"):
+            return False
     except (ValueError, TypeError):
         pass
+
+    get_input_emb = getattr(model, "get_input_embeddings", None)
+    if callable(get_input_emb):
+        try:
+            emb = get_input_emb()
+            if isinstance(emb, nn.Embedding):
+                return True
+        except Exception:
+            pass
+
+    for name, mod in model.named_modules():
+        if mod is model:
+            continue
+        if isinstance(mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.Linear)):
+            return False
+        if isinstance(mod, nn.Embedding):
+            if _is_aux_embedding_name(name):
+                continue
+            return True
 
     return False
 
@@ -361,10 +457,11 @@ def generate_input(
 ) -> Dict[str, Any]:
     """Generate appropriate sample input for the model."""
     if _is_language_model(model):
-        # Language model: generate integer token IDs
+        # Language model: generate integer token IDs within real embedding vocab range
         batch = input_shape[0] if len(input_shape) >= 1 else 1
         seq_len = input_shape[1] if len(input_shape) >= 2 else 512
-        input_ids = torch.randint(0, 32000, (batch, seq_len), device=device, dtype=torch.long)
+        vocab_size = _infer_vocab_size(model)
+        input_ids = torch.randint(0, vocab_size, (batch, seq_len), device=device, dtype=torch.long)
         return {"input_ids": input_ids}
     else:
         # Generic model: generate float tensor of given shape
@@ -372,20 +469,26 @@ def generate_input(
         return {"x": x}
 
 
+def _is_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
 def _try_forward(
     model: nn.Module,
     inputs: Dict[str, Any],
 ) -> bool:
-    """Attempt a forward pass. Returns True on success."""
+    """Attempt a forward pass. Returns True on success. Never swallows CUDA OOM."""
     try:
-        if "input_ids" in inputs:
-            model(input_ids=inputs["input_ids"])
-        elif "x" in inputs:
-            model(inputs["x"])
-        else:
-            model(**inputs)
+        out = _run_forward(model, inputs)
+        del out
         return True
-    except Exception:
+    except Exception as exc:
+        if exc.__traceback__ is not None:
+            traceback.clear_frames(exc.__traceback__)
+        if _is_oom_error(exc):
+            raise
         return False
 
 
@@ -396,7 +499,7 @@ def _prepare_model_and_input(
     device: str,
 ) -> Tuple[nn.Module, Dict[str, Any]]:
     """Move model to device, generate input, validate forward pass.
-    Handles OOM by trying smaller batch sizes."""
+    Handles OOM by releasing references and trying smaller batch sizes."""
     model = model.to(device=device)
     # Cast model dtype if not float32
     if dtype in (torch.float16, torch.bfloat16):
@@ -404,53 +507,56 @@ def _prepare_model_and_input(
     model.eval()
 
     original_batch = input_shape[0] if len(input_shape) >= 1 else 1
+    batch_candidates = list(dict.fromkeys([original_batch, max(1, original_batch // 2), 1]))
 
-    for attempt_batch in [original_batch, max(1, original_batch // 2), 1]:
+    for attempt_batch in batch_candidates:
         current_shape = [attempt_batch] + input_shape[1:]
         inputs = generate_input(model, current_shape, dtype, device)
+        oom_hit = False
+        oom_msg = ""
 
         try:
             with torch.no_grad():
-                success = _try_forward(model, inputs)
-            if success:
-                if attempt_batch != original_batch:
-                    print(
-                        f"  NOTE: Reduced batch size from {original_batch} to "
-                        f"{attempt_batch} to fit in GPU memory."
-                    )
-                return model, inputs
-        except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
-            if attempt_batch == 1:
+                out = _run_forward(model, inputs)
+                del out
+            if attempt_batch != original_batch:
+                print(
+                    f"  NOTE: Reduced batch size from {original_batch} to "
+                    f"{attempt_batch} to fit in GPU memory."
+                )
+            return model, inputs
+        except Exception as e:
+            if _is_oom_error(e):
+                oom_hit = True
+                oom_msg = str(e)
+                if e.__traceback__ is not None:
+                    traceback.clear_frames(e.__traceback__)
+            else:
                 raise RuntimeError(
-                    "Model does not fit in GPU memory even with batch_size=1. "
-                    f"GPU memory: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB"
+                    f"Forward pass failed: {e}\n"
+                    "Check that --input-shape and --class-name are correct."
+                ) from e
+
+        # Drop input tensor refs (and wait until after `except` exits so exception
+        # traceback refs are gone) before reclaiming memory and retrying.
+        del inputs
+        if oom_hit:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if attempt_batch == 1:
+                mem_info = ""
+                if torch.cuda.is_available():
+                    mem_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
+                    mem_info = f" GPU memory: {mem_gb:.1f} GB"
+                raise RuntimeError(
+                    f"Model does not fit in GPU memory even with batch_size=1.{mem_info}"
+                    + (f" ({oom_msg})" if oom_msg else "")
                 )
             print(
                 f"  OOM with batch_size={attempt_batch}, trying smaller..."
             )
             continue
-        except Exception as e:
-            # Forward pass failed for a non-OOM reason -- try passing x as positional arg
-            if "x" in inputs:
-                try:
-                    with torch.no_grad():
-                        model(inputs["x"])
-                    if attempt_batch != original_batch:
-                        print(
-                            f"  NOTE: Reduced batch size from {original_batch} to "
-                            f"{attempt_batch}."
-                        )
-                    return model, inputs
-                except torch.cuda.OutOfMemoryError:
-                    torch.cuda.empty_cache()
-                    continue
-                except Exception:
-                    pass
-            raise RuntimeError(
-                f"Forward pass failed: {e}\n"
-                "Check that --input-shape and --class-name are correct."
-            ) from e
 
     raise RuntimeError("Could not run forward pass with any batch size.")
 
@@ -526,17 +632,21 @@ class KernelRecord:
     supported: bool = False
 
 
-def _run_forward(model: nn.Module, inputs: Dict[str, Any]) -> None:
+def _run_forward(model: nn.Module, inputs: Dict[str, Any]) -> Any:
     """Run a single forward pass with the correct calling convention."""
     if "input_ids" in inputs:
-        model(input_ids=inputs["input_ids"])
+        if _accepts_explicit_kwarg(model, "input_ids"):
+            return model(input_ids=inputs["input_ids"])
+        return model(inputs["input_ids"])
     elif "x" in inputs:
         try:
-            model(inputs["x"])
+            return model(inputs["x"])
         except TypeError:
-            model(**inputs)
+            if _accepts_explicit_kwarg(model, "x"):
+                return model(**inputs)
+            raise
     else:
-        model(**inputs)
+        return model(**inputs)
 
 
 def profile_model(
