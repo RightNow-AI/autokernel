@@ -16,6 +16,7 @@ KERNEL_TYPE = "flash_attention"
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.interpreter import InterpretedFunction
 import math
 
 
@@ -144,7 +145,7 @@ def kernel_fn(
         causal: whether to apply causal masking
         sm_scale: softmax scale factor, default 1/sqrt(head_dim)
     """
-    assert Q.is_cuda and K.is_cuda and V.is_cuda
+    assert (Q.is_cuda and K.is_cuda and V.is_cuda) or isinstance(flash_attention_kernel, InterpretedFunction)
 
     Z, H, M_size, D = Q.shape
     _, _, N_size, _ = K.shape

@@ -14,6 +14,7 @@ KERNEL_TYPE = "softmax"
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.interpreter import InterpretedFunction
 
 
 @triton.jit
@@ -56,7 +57,7 @@ def softmax_kernel(
 
 def kernel_fn(x: torch.Tensor) -> torch.Tensor:
     """Entry point called by bench.py. Must match reference.softmax_ref signature."""
-    assert x.is_cuda
+    assert x.is_cuda or isinstance(softmax_kernel, InterpretedFunction)
 
     # Flatten to 2D for row-parallel processing
     orig_shape = x.shape
