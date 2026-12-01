@@ -24,9 +24,12 @@ def layernorm_ref(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps
 
 # RMS Normalization
 def rmsnorm_ref(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """RMS normalization."""
-    rms = torch.sqrt(torch.mean(x ** 2, dim=-1, keepdim=True) + eps)
-    return (x / rms) * weight
+    """RMS normalization (accumulated in at least float32 to prevent fp16/bf16 overflow/underflow)."""
+    orig_dtype = x.dtype
+    calc_dtype = torch.promote_types(orig_dtype, torch.float32)
+    x_calc = x.to(calc_dtype)
+    rms = torch.sqrt(torch.mean(x_calc ** 2, dim=-1, keepdim=True) + eps)
+    return ((x_calc / rms) * weight.to(calc_dtype)).to(orig_dtype)
 
 # Flash Attention
 def flash_attention_ref(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor, causal: bool = True, sm_scale: float = None) -> torch.Tensor:
@@ -56,8 +59,8 @@ def fused_mlp_ref(x: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor, w_d
 
 # Cross Entropy Loss
 def cross_entropy_ref(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-    """Standard cross entropy loss."""
-    return F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+    """Standard cross entropy loss (computed and returned in float32)."""
+    return F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), targets.reshape(-1))
 
 # Rotary Position Embedding
 def rotary_embedding_ref(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
