@@ -2,6 +2,8 @@
 
 [![Discord](https://img.shields.io/badge/Discord-Join%20us-5865F2?logo=discord&logoColor=white)](https://discord.gg/UfEyc72t)
 
+RightNow AI now offers this [as a service](https://www.rightnowai.co/optimizations): name your model and your GPU, and get optimized kernels to run on your own hardware.
+
 **Autoresearch for GPU kernels.** Give it any PyTorch model, go to sleep, wake up to optimized Triton or CUDA C++ kernels.
 
 ![AutoKernel Progress](progress.png)
