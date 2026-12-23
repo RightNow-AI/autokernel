@@ -370,17 +370,23 @@ class ModelNew(nn.Module):
 
 ## Scoring
 
-After optimizing individual problems, run the batch scorer:
+After optimizing individual problems, save each problem's `kernel.py` into a solutions
+directory (e.g., `solutions/level1/1.py`, `solutions/L1_P001.py`, `solutions/level1_p1.py`,
+`solutions/L1_p1.py`, or `solutions/1.py`) and run the batch scorer:
 
 ```bash
-# Score all Level 1 problems
-uv run kernelbench/scorer.py --level 1
+# Score saved optimized solutions for Level 1 (use --scores-path to keep default scores clean)
+uv run kernelbench/scorer.py --level 1 --solutions-dir solutions/ --scores-path workspace/solutions_scores.json
 
-# Score specific problems
+# Score specific saved solutions
+uv run kernelbench/scorer.py --level 1 --problems 1-20 --solutions-dir solutions/ --scores-path workspace/solutions_scores.json
+
+# Baseline score against unmodified starter templates (without --solutions-dir)
 uv run kernelbench/scorer.py --level 1 --problems 1-20
 
 # View aggregate results
 uv run kernelbench/scorer.py --report
+uv run kernelbench/scorer.py --report --scores-path workspace/solutions_scores.json
 ```
 
 The scorer reports `fast_p` at thresholds: 1.0x, 1.1x, 1.25x, 1.5x, 2.0x, 3.0x, 5.0x.

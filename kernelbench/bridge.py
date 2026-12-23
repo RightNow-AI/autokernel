@@ -24,9 +24,10 @@ import json
 import os
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -306,7 +307,15 @@ import torch.nn.functional as F
         """Extract Model class source and produce a renamed ModelNew copy."""
         model_src = self._extract_class("Model")
         if model_src:
-            return model_src.replace("class Model(", "class ModelNew(", 1)
+            renamed = re.sub(
+                r"^(class\s+)Model(\s*(?:\(|:))",
+                r"\1ModelNew\2",
+                model_src,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            renamed = re.sub(r"\bsuper\(\s*Model\s*,", "super(ModelNew,", renamed)
+            return renamed
 
         # Fallback: delegate wrapper
         return '''class ModelNew(nn.Module):
@@ -323,20 +332,32 @@ import torch.nn.functional as F
 
     def _extract_class(self, class_name: str) -> Optional[str]:
         """Extract a class definition (including body) from source."""
-        lines = self.source_code.split("\n")
+        lines = self.source_code.splitlines()
+        try:
+            tree = ast.parse(self.source_code)
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and node.name == class_name:
+                    start = min(
+                        [node.lineno] + [d.lineno for d in node.decorator_list]
+                    ) - 1
+                    end = node.end_lineno
+                    if end is not None:
+                        return "\n".join(lines[start:end])
+        except SyntaxError:
+            pass
+
         collecting = False
         class_lines: List[str] = []
 
         for line in lines:
-            if re.match(rf"^class\s+{class_name}\s*\(", line):
+            if re.match(rf"^class\s+{class_name}\s*(?:\(|:)", line):
                 collecting = True
                 class_lines.append(line)
                 continue
             if collecting:
                 # End of class: non-empty, non-indented, top-level construct
                 if line.strip() and not line[0].isspace() and not line.strip().startswith("#"):
-                    if re.match(r"^(class |def |@)", line):
-                        break
+                    break
                 class_lines.append(line)
 
         if class_lines:
@@ -351,6 +372,45 @@ import torch.nn.functional as F
 # Problem loading from various sources
 # ---------------------------------------------------------------------------
 
+def _select_hf_splits(
+    ds: Any,
+    level: Optional[int] = None,
+) -> List[Tuple[str, Any]]:
+    """Select relevant (split_name, split_dataset) pairs from a HuggingFace load_dataset result."""
+    if not isinstance(ds, Mapping):
+        split_name = f"level_{level}" if level is not None else "default"
+        return [(split_name, ds)]
+
+    # ScalingIntelligence/KernelBench organizes problems into level_1..level_4 splits.
+    level_splits: List[Tuple[int, str]] = []
+    for key in ds.keys():
+        m = re.match(r"^level_?(\d+)$", str(key))
+        if m:
+            level_splits.append((int(m.group(1)), str(key)))
+
+    if level_splits:
+        level_splits.sort(key=lambda pair: pair[0])
+        if level is not None:
+            return [(k, ds[k]) for lvl, k in level_splits if lvl == level]
+        return [(k, ds[k]) for _, k in level_splits]
+
+    # Fallback for single-split datasets (e.g. test/train/validation)
+    for split in ("test", "train", "validation"):
+        if split in ds:
+            return [(split, ds[split])]
+
+    return [(str(k), v) for k, v in ds.items()]
+
+
+def _first_not_none(entry: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
+    """Return the first non-None value for any of `keys` in `entry`, or `default`."""
+    for key in keys:
+        val = entry.get(key)
+        if val is not None:
+            return val
+    return default
+
+
 def load_from_huggingface(
     level: Optional[int] = None,
     problem_id: Optional[int] = None,
@@ -364,44 +424,64 @@ def load_from_huggingface(
         sys.exit(1)
 
     print("Loading KernelBench dataset from HuggingFace...")
-    try:
-        ds = load_dataset("ScalingIntelligence/KernelBench", split="test")
-    except Exception:
-        # Try without split (some versions use different splits)
+    ds = None
+    if level is not None:
         try:
-            ds = load_dataset("ScalingIntelligence/KernelBench")
-            # Try common split names
-            for split in ["test", "train", "validation"]:
-                if split in ds:
-                    ds = ds[split]
-                    break
-            else:
-                # Use first available split
-                ds = next(iter(ds.values()))
+            ds = load_dataset("ScalingIntelligence/KernelBench", split=f"level_{level}")
+        except (ValueError, KeyError, TypeError) as e:
+            if isinstance(e, json.JSONDecodeError):
+                print(f"ERROR: Failed to load dataset: {e}")
+                print("       Check your network connection and HuggingFace access.")
+                sys.exit(1)
+            # Split name may not exist in older or single-split snapshots;
+            # fall back to loading the DatasetDict without retrying on network errors.
+            ds = None
         except Exception as e:
             print(f"ERROR: Failed to load dataset: {e}")
             print("       Check your network connection and HuggingFace access.")
             sys.exit(1)
 
+    if ds is None:
+        try:
+            ds = load_dataset("ScalingIntelligence/KernelBench")
+        except Exception as e:
+            print(f"ERROR: Failed to load dataset: {e}")
+            print("       Check your network connection and HuggingFace access.")
+            sys.exit(1)
+
+    selected_splits = _select_hf_splits(ds, level=level)
+
     problems = []
-    for entry in ds:
-        p_level = int(entry.get("level", entry.get("Level", 0)))
-        p_id = int(entry.get("problem_id", entry.get("Problem_ID", 0)))
-        p_name = str(entry.get("name", entry.get("Name", f"problem_{p_id}")))
-        p_code = str(entry.get("code", entry.get("Code", "")))
+    for split_name, split_ds in selected_splits:
+        m = re.match(r"^level_?(\d+)$", str(split_name))
+        split_level = int(m.group(1)) if m else None
 
-        if not p_code.strip():
-            continue
-        if level is not None and p_level != level:
-            continue
-        if problem_id is not None and p_id != problem_id:
-            continue
+        for entry in split_ds:
+            raw_level = _first_not_none(entry, "level", "Level", default=split_level)
+            raw_pid = _first_not_none(entry, "problem_id", "Problem_ID")
+            if raw_level is None or raw_pid is None:
+                continue
+            try:
+                p_level = int(raw_level)
+                p_id = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
 
-        prob = KernelBenchProblem(
-            level=p_level, problem_id=p_id, name=p_name, source_code=p_code,
-        )
-        prob.save_to_cache()
-        problems.append(prob)
+            p_name = str(_first_not_none(entry, "name", "Name", default=f"problem_{p_id}"))
+            p_code = str(_first_not_none(entry, "code", "Code", default=""))
+
+            if not p_code.strip():
+                continue
+            if level is not None and p_level != level:
+                continue
+            if problem_id is not None and p_id != problem_id:
+                continue
+
+            prob = KernelBenchProblem(
+                level=p_level, problem_id=p_id, name=p_name, source_code=p_code,
+            )
+            prob.save_to_cache()
+            problems.append(prob)
 
     print(f"  Cached {len(problems)} problem(s).")
     return problems
