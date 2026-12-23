@@ -132,7 +132,7 @@ TOLERANCES_MAP: Dict[str, Dict[str, Dict[str, float]]] = {
 # FLOPS formulas as source strings, per op_type
 FLOPS_FN_SRC: Dict[str, str] = {
     "matmul":           'return 2 * s["M"] * s["N"] * s["K"]',
-    "flash_attention":  'return 4 * s["batch"] * s["heads"] * (s["seq_len"] ** 2) * s["head_dim"]',
+    "flash_attention":  'return 2 * s["batch"] * s["heads"] * (s["seq_len"] ** 2) * s["head_dim"]',
     "layernorm":        'return 8 * s["batch"] * s["dim"]',
     "softmax":          'return 5 * s["rows"] * s["cols"]',
     "cross_entropy":    'return 4 * s["batch"] * s["vocab"]',

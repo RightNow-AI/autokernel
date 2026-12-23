@@ -600,8 +600,9 @@ KERNEL_CONFIGS: Dict[str, Dict[str, Any]] = {
             torch.bfloat16: {"atol": 2e-2, "rtol": 2e-2},
             torch.float32:  {"atol": 1e-4, "rtol": 1e-4},
         },
-        # 4*N*S^2*D FLOPs (Q@K^T + softmax + attn@V)
-        "flops_fn": lambda s: 4 * s["batch"] * s["heads"] * (s["seq_len"] ** 2) * s["head_dim"],
+        # Causal attention computes the lower triangle of SxS scores:
+        # 4 * B * H * S^2 * D / 2 = 2 * B * H * S^2 * D FLOPs
+        "flops_fn": lambda s: 2 * s["batch"] * s["heads"] * (s["seq_len"] ** 2) * s["head_dim"],
         "bytes_fn": lambda s, dt: 3 * s["batch"] * s["heads"] * s["seq_len"] * s["head_dim"] * _dtype_bytes(dt) + \
                                    s["batch"] * s["heads"] * s["seq_len"] * s["head_dim"] * _dtype_bytes(dt),
         "input_generator": gen_flash_attention_inputs,
@@ -845,9 +846,37 @@ def _compare(output: torch.Tensor, expected: torch.Tensor, atol: float, rtol: fl
             "pct_within_tol": 0.0,
         }
 
-    # Cast both to float32 for comparison
-    out_f = output.float()
-    exp_f = expected.float()
+    if output.device != expected.device:
+        return {
+            "match": False,
+            "reason": f"device mismatch: {output.device} vs {expected.device}",
+            "max_abs_error": float("inf"),
+            "mean_abs_error": float("inf"),
+            "pct_within_tol": 0.0,
+        }
+
+    if output.dtype != expected.dtype:
+        return {
+            "match": False,
+            "reason": f"dtype mismatch: {output.dtype} vs {expected.dtype}",
+            "max_abs_error": float("inf"),
+            "mean_abs_error": float("inf"),
+            "pct_within_tol": 0.0,
+        }
+
+    if output.numel() == 0:
+        return {
+            "match": True,
+            "reason": "",
+            "max_abs_error": 0.0,
+            "mean_abs_error": 0.0,
+            "pct_within_tol": 100.0,
+        }
+
+    # Promote to at least float32 for comparison (without downcasting float64)
+    calc_dtype = torch.promote_types(output.dtype, torch.float32)
+    out_f = output.to(calc_dtype)
+    exp_f = expected.to(calc_dtype)
 
     abs_diff = (out_f - exp_f).abs()
     max_abs = abs_diff.max().item()
@@ -1233,6 +1262,19 @@ def _do_bench(fn: Callable, warmup: int = 25, rep: int = 100) -> float:
     return times[len(times) // 2]  # median
 
 
+def _peak_tflops_for_dtype(gpu: GPUSpec, dtype: torch.dtype) -> float:
+    """Select the GPU's peak TFLOP/s matching the benchmarked dtype."""
+    if dtype == torch.bfloat16:
+        return gpu.peak_tflops_bf16 if gpu.peak_tflops_bf16 > 0 else gpu.peak_tflops_fp16
+    if dtype == torch.float32:
+        return gpu.peak_tflops_fp32 if gpu.peak_tflops_fp32 > 0 else (gpu.peak_tflops_fp16 / 2.0)
+    if dtype == torch.float64:
+        if gpu.peak_tflops_fp32 > 0:
+            return gpu.peak_tflops_fp32 / 2.0
+        return gpu.peak_tflops_fp16 / 4.0
+    return gpu.peak_tflops_fp16
+
+
 def run_performance(kernel_fn: Callable, config: dict, gpu: GPUSpec,
                     sizes_filter: str = "all", calibration: Optional[dict] = None) -> dict:
     """Run performance benchmarks. Returns dict with metrics.
@@ -1312,18 +1354,14 @@ def run_performance(kernel_fn: Callable, config: dict, gpu: GPUSpec,
             bandwidth_gb_s = nbytes / (kernel_ms / 1000.0) / 1e9 if kernel_ms > 0 else 0.0
             ref_throughput_tflops = flops / (ref_ms / 1000.0) / 1e12 if ref_ms > 0 else 0.0
 
-            # Roofline analysis
+            # Roofline analysis (using peak compute for the active dtype)
+            peak_tflops = _peak_tflops_for_dtype(gpu, dtype)
             arithmetic_intensity = flops / nbytes if nbytes > 0 else 0.0
-            ridge_point = (gpu.peak_tflops_fp16 * 1e12) / (gpu.peak_bandwidth_gb_s * 1e9) if gpu.peak_bandwidth_gb_s > 0 else 0.0
+            ridge_point = (peak_tflops * 1e12) / (gpu.peak_bandwidth_gb_s * 1e9) if gpu.peak_bandwidth_gb_s > 0 else 0.0
 
-            if arithmetic_intensity < ridge_point:
-                bottleneck = "memory_bound"
-                pct_peak_bandwidth = (bandwidth_gb_s / gpu.peak_bandwidth_gb_s * 100.0) if gpu.peak_bandwidth_gb_s > 0 else 0.0
-                pct_peak_compute = (throughput_tflops / gpu.peak_tflops_fp16 * 100.0) if gpu.peak_tflops_fp16 > 0 else 0.0
-            else:
-                bottleneck = "compute_bound"
-                pct_peak_compute = (throughput_tflops / gpu.peak_tflops_fp16 * 100.0) if gpu.peak_tflops_fp16 > 0 else 0.0
-                pct_peak_bandwidth = (bandwidth_gb_s / gpu.peak_bandwidth_gb_s * 100.0) if gpu.peak_bandwidth_gb_s > 0 else 0.0
+            pct_peak_bandwidth = (bandwidth_gb_s / gpu.peak_bandwidth_gb_s * 100.0) if gpu.peak_bandwidth_gb_s > 0 else 0.0
+            pct_peak_compute = (throughput_tflops / peak_tflops * 100.0) if peak_tflops > 0 else 0.0
+            bottleneck = "memory_bound" if arithmetic_intensity < ridge_point else "compute_bound"
 
             speedup = ref_ms / kernel_ms if kernel_ms > 0 else 0.0
             peak = peak_fn(calibration, sz, dtype) if peak_fn else None
@@ -1339,6 +1377,7 @@ def run_performance(kernel_fn: Callable, config: dict, gpu: GPUSpec,
                 "throughput_tflops": throughput_tflops,
                 "bandwidth_gb_s": bandwidth_gb_s,
                 "ref_throughput_tflops": ref_throughput_tflops,
+                "peak_tflops_for_dtype": peak_tflops,
                 "pct_peak_compute": pct_peak_compute,
                 "pct_peak_bandwidth": pct_peak_bandwidth,
                 "arithmetic_intensity": arithmetic_intensity,
@@ -1355,9 +1394,12 @@ def run_performance(kernel_fn: Callable, config: dict, gpu: GPUSpec,
 
             calibrated = (f" | {entry['pct_calibrated_peak']:.1f}% of calibrated peak" if peak
                           else " | calibrated peak: absent" if peak_fn else "")
+            bound_metric = (f"{pct_peak_bandwidth:.1f}% bw [memory_bound]"
+                            if bottleneck == "memory_bound"
+                            else f"{pct_peak_compute:.1f}% peak [compute_bound]")
             print(f"    kernel: {kernel_us:.2f} us | pytorch: {ref_us:.2f} us | "
                   f"speedup: {speedup:.3f}x | {throughput_tflops:.3f} TFLOPS | "
-                  f"{pct_peak_compute:.1f}% peak{calibrated}")
+                  f"{bandwidth_gb_s:.1f} GB/s | {bound_metric}{calibrated}")
 
         except torch.cuda.OutOfMemoryError:
             print(f"    SKIP: {label} -> OOM")
@@ -1603,16 +1645,21 @@ def main():
 
     perf_results = {"primary": None, "all": []}
     peak_vram_mb = 0.0
-    try:
-        sizes_filter = args.sizes
-        if args.quick:
-            sizes_filter = "large"
-        torch.cuda.reset_peak_memory_stats()
-        perf_results = run_performance(kernel_fn, config, gpu, sizes_filter=sizes_filter, calibration=calibration)
-        peak_vram_mb = torch.cuda.max_memory_allocated() / 1024 / 1024
-    except Exception as e:
-        print(f"\nFATAL: Performance benchmarking crashed: {type(e).__name__}: {e}")
-        traceback.print_exc()
+    if correctness_results["correctness"] != "PASS":
+        print("  SKIP: correctness failed -- skipping performance benchmarking.")
+    else:
+        try:
+            sizes_filter = args.sizes
+            if args.quick:
+                sizes_filter = "large"
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+            perf_results = run_performance(kernel_fn, config, gpu, sizes_filter=sizes_filter, calibration=calibration)
+            if torch.cuda.is_available():
+                peak_vram_mb = torch.cuda.max_memory_allocated() / 1024 / 1024
+        except Exception as e:
+            print(f"\nFATAL: Performance benchmarking crashed: {type(e).__name__}: {e}")
+            traceback.print_exc()
 
     primary = perf_results.get("primary")
     if primary is not None:
@@ -1669,15 +1716,19 @@ def main():
     if len(all_perf) > 1:
         print(f"\n=== SIZE SWEEP ===")
         cal_col = calibration is not None
-        print(f"{'size':<12} {'kernel_us':>12} {'pytorch_us':>12} {'speedup':>10} {'tflops':>10} {'%peak':>8}"
+        print(f"{'size':<12} {'kernel_us':>10} {'pytorch_us':>10} {'speedup':>9} "
+              f"{'tflops':>9} {'gb/s':>9} {'%comp':>7} {'%bw':>7} {'bound':<7}"
               + (f" {'%cal':>8}" if cal_col else ""))
-        print("-" * (75 if cal_col else 66))
+        print("-" * (96 if cal_col else 87))
         for entry in all_perf:
             pct_cal = entry.get("pct_calibrated_peak")
             cal = (f" {pct_cal:>7.1f}%" if pct_cal is not None else f" {'absent':>8}") if cal_col else ""
-            print(f"{entry['label']:<12} {entry['kernel_latency_us']:>12.2f} "
-                  f"{entry['pytorch_latency_us']:>12.2f} {entry['speedup_vs_pytorch']:>9.3f}x "
-                  f"{entry['throughput_tflops']:>10.3f} {entry['pct_peak_compute']:>7.1f}%{cal}")
+            bound_tag = "memory" if entry["bottleneck"] == "memory_bound" else "compute"
+            print(f"{entry['label']:<12} {entry['kernel_latency_us']:>10.2f} "
+                  f"{entry['pytorch_latency_us']:>10.2f} {entry['speedup_vs_pytorch']:>8.3f}x "
+                  f"{entry['throughput_tflops']:>9.3f} {entry['bandwidth_gb_s']:>9.1f} "
+                  f"{entry['pct_peak_compute']:>6.1f}% {entry['pct_peak_bandwidth']:>6.1f}% "
+                  f"{bound_tag:<7}{cal}")
 
     # ------------------------------------------------------------------
     # Profiling (optional)
@@ -1699,13 +1750,18 @@ def main():
     print(f"correctness: {correctness_results['correctness']}")
     print(f"throughput_tflops: {throughput:.3f}")
     if primary:
+        print(f"bandwidth_gb_s: {primary['bandwidth_gb_s']:.1f}")
         print(f"speedup_vs_pytorch: {primary['speedup_vs_pytorch']:.3f}x")
         print(f"pct_peak_compute: {primary['pct_peak_compute']:.1f}%")
+        print(f"pct_peak_bandwidth: {primary['pct_peak_bandwidth']:.1f}%")
+        print(f"bottleneck: {primary['bottleneck']}")
         if primary.get("pct_calibrated_peak") is not None:
             print(f"pct_calibrated_peak: {primary['pct_calibrated_peak']:.1f}%")
     else:
+        print(f"bandwidth_gb_s: 0.0")
         print(f"speedup_vs_pytorch: 0.000x")
         print(f"pct_peak_compute: 0.0%")
+        print(f"pct_peak_bandwidth: 0.0%")
     print(f"bench_time_seconds: {t_elapsed:.1f}")
 
     if t_elapsed > 90:
