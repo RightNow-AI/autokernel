@@ -8,6 +8,7 @@ KERNEL_TYPE = "rmsnorm"
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.interpreter import InterpretedFunction
 
 
 @triton.jit
@@ -44,7 +45,7 @@ def rmsnorm_kernel(
 
 def kernel_fn(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Entry point called by bench.py. Must match reference.rmsnorm_ref signature."""
-    assert x.is_cuda
+    assert (x.is_cuda and weight.is_cuda) or isinstance(rmsnorm_kernel, InterpretedFunction)
     M, N = x.shape
     out = torch.empty_like(x)
 

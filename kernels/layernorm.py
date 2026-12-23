@@ -14,6 +14,7 @@ KERNEL_TYPE = "layernorm"
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.interpreter import InterpretedFunction
 
 
 @triton.jit
@@ -69,7 +70,7 @@ def kernel_fn(
     eps: float = 1e-5,
 ) -> torch.Tensor:
     """Entry point called by bench.py. Must match reference.layernorm_ref signature."""
-    assert x.is_cuda
+    assert (x.is_cuda and weight.is_cuda and bias.is_cuda) or isinstance(layernorm_kernel, InterpretedFunction)
 
     # Flatten to 2D for row-parallel processing
     orig_shape = x.shape

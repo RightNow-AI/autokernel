@@ -19,6 +19,7 @@ KERNEL_TYPE = "rotary_embedding"
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.interpreter import InterpretedFunction
 
 
 @triton.jit
@@ -88,7 +89,7 @@ def kernel_fn(
     Returns:
         Tensor of same shape as x with rotary embeddings applied.
     """
-    assert x.is_cuda
+    assert (x.is_cuda and cos.is_cuda and sin.is_cuda) or isinstance(rotary_embedding_kernel, InterpretedFunction)
 
     orig_shape = x.shape
     head_dim = x.shape[-1]

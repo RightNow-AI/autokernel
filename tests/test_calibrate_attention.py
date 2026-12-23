@@ -125,12 +125,13 @@ class ResultTests(unittest.TestCase):
         return code, out.getvalue()
 
     def test_attention_peak_sits_next_to_the_bandwidth_and_gemm_peaks(self):
-        path = os.path.join(tempfile.mkdtemp(), "calibrate.json")
-        code, out = self.run_main("--attention", "16x48:8/2:32", "--attention", "8x40:8/2:64", "--json", "--out", path)
-        self.assertEqual(code, 0)
-        result = json.loads(out)
-        with open(path, encoding="utf-8") as f:
-            self.assertEqual(json.load(f), result)  # --out writes the same object
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "calibrate.json")
+            code, out = self.run_main("--attention", "16x48:8/2:32", "--attention", "8x40:8/2:64", "--json", "--out", path)
+            self.assertEqual(code, 0)
+            result = json.loads(out)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), result)  # --out writes the same object
         keys = list(result)
         self.assertEqual(keys[keys.index("bandwidth_gb_s"):],
                          ["bandwidth_gb_s", "fp16_tflops", "bf16_tflops", "attention_tflops", "attention"])

@@ -19,6 +19,7 @@ KERNEL_TYPE = "matmul"  # must match a key in bench.py KERNEL_CONFIGS
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.interpreter import InterpretedFunction
 
 
 @triton.jit
@@ -61,7 +62,7 @@ def matmul_kernel(
 
 def kernel_fn(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
     """Entry point called by bench.py. Must match reference.matmul_ref signature."""
-    assert A.is_cuda and B.is_cuda
+    assert (A.is_cuda and B.is_cuda) or isinstance(matmul_kernel, InterpretedFunction)
     M, K = A.shape
     K2, N = B.shape
     assert K == K2

@@ -20,6 +20,7 @@ KERNEL_TYPE = "fused_mlp"
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.interpreter import InterpretedFunction
 
 
 @triton.jit
@@ -88,8 +89,8 @@ def fused_gate_up_kernel(
         # SiLU(x) = x * sigmoid(x)
         gate_activated = acc_gate * tl.sigmoid(acc_gate)
     else:
-        # GELU approximation
-        gate_activated = 0.5 * acc_gate * (1.0 + tl.math.tanh(0.7978845608 * (acc_gate + 0.044715 * acc_gate * acc_gate * acc_gate)))
+        # GELU(x) = 0.5 * x * (1 + erf(x / sqrt(2)))
+        gate_activated = 0.5 * acc_gate * (1.0 + tl.math.erf(acc_gate * 0.7071067811865476))
 
     result = gate_activated * acc_up
 
@@ -120,7 +121,7 @@ def kernel_fn(
         w_down: [hidden_size, intermediate_size]
         activation: "silu" or "gelu"
     """
-    assert x.is_cuda
+    assert (x.is_cuda and w_gate.is_cuda and w_up.is_cuda and w_down.is_cuda) or isinstance(fused_gate_up_kernel, InterpretedFunction)
 
     # Handle multi-dim input
     orig_shape = x.shape

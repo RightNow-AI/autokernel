@@ -40,6 +40,16 @@ hf-kernels = [
     "kernels>=0.4.0",
     "huggingface-hub>=0.20.0",
 ]
+# Offline test tooling
+test = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests", "engine"]
+python_files = ["test_*.py"]
+addopts = "-ra"
 
 [tool.uv.sources]
 torch = [

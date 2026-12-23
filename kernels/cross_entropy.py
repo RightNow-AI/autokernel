@@ -15,6 +15,7 @@ KERNEL_TYPE = "cross_entropy"
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.interpreter import InterpretedFunction
 
 
 @triton.jit
@@ -78,7 +79,7 @@ def kernel_fn(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     Returns:
         Scalar mean cross-entropy loss
     """
-    assert logits.is_cuda and targets.is_cuda
+    assert (logits.is_cuda and targets.is_cuda) or isinstance(cross_entropy_kernel, InterpretedFunction)
 
     # Handle multi-dim: flatten to 2D
     if logits.ndim > 2:

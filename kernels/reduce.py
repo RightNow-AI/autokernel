@@ -15,6 +15,7 @@ KERNEL_TYPE = "reduce"
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.interpreter import InterpretedFunction
 
 
 @triton.jit
@@ -59,7 +60,7 @@ def kernel_fn(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
     Returns:
         Tensor with the specified dimension reduced (summed).
     """
-    assert x.is_cuda
+    assert x.is_cuda or isinstance(reduce_sum_kernel, InterpretedFunction)
 
     # Normalize dim
     if dim < 0:

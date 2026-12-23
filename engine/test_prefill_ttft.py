@@ -219,8 +219,9 @@ class _Closing:
         return None
 
 
-def write_files(*docs):
-    folder = tempfile.mkdtemp()
+def write_files(*docs, folder=None):
+    if folder is None:
+        raise ValueError("folder must be provided to avoid leaking temporary directories")
     paths = []
     for i, d in enumerate(docs):
         paths.append(os.path.join(folder, f"{i}.json"))
@@ -244,8 +245,13 @@ def run_server(server, *argv):
 
 
 class CommandTests(unittest.TestCase):
+    def _tmpdir(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return tmp.name
+
     def files(self, *docs):
-        return write_files(*docs)
+        return write_files(*docs, folder=self._tmpdir())
 
     def call(self, *argv):
         return call(*argv)
@@ -282,7 +288,7 @@ class CommandTests(unittest.TestCase):
         code, out = self.call("table", *self.files(doc("stock", 2.0, a), doc("exp1", 1.0, a)))
         self.assertEqual(code, 0)
         self.assertIn("| 1 | exp1 | cold | 1.000 (2.00x) |", out)
-        code, _ = self.call("compare", os.path.join(tempfile.mkdtemp(), "missing.json"), "x.json")
+        code, _ = self.call("compare", os.path.join(self._tmpdir(), "missing.json"), "x.json")
         self.assertEqual(code, 3)
 
     def test_table_of_one_warm_run_reports_cold_vs_warm(self):
@@ -314,11 +320,12 @@ class CommandTests(unittest.TestCase):
         self.assertEqual((code, plan["legs"], plan["requests_per_run"]), (0, ["cold", "warm"], 2))
 
     def test_run_writes_a_loadable_result(self):
-        out_path = os.path.join(tempfile.mkdtemp(), "r.json")
-        code, _ = run_server(FakeServer(), "--label", "stock", "--isl", "64", "--runs", "2", "--out", out_path)
-        self.assertEqual(code, 0)
-        loaded = pt.load(out_path)
-        self.assertEqual((loaded["label"], loaded["results"]["64"]["summary"]["cold"]["valid_runs"]), ("stock", 2))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "r.json")
+            code, _ = run_server(FakeServer(), "--label", "stock", "--isl", "64", "--runs", "2", "--out", out_path)
+            self.assertEqual(code, 0)
+            loaded = pt.load(out_path)
+            self.assertEqual((loaded["label"], loaded["results"]["64"]["summary"]["cold"]["valid_runs"]), ("stock", 2))
 
 
 class SchemaTests(unittest.TestCase):
@@ -330,51 +337,51 @@ class SchemaTests(unittest.TestCase):
                 "cached_tokens", "unreported_cache_runs"}
 
     def test_a_warm_run_writes_the_documented_schema(self):
-        folder = tempfile.mkdtemp()
-        out_path, id_path = os.path.join(folder, "r.json"), os.path.join(folder, "id.json")
-        with open(id_path, "w", encoding="utf-8") as f:
-            json.dump(identity(), f)
-        code, _ = run_server(FakeServer(), "--label", "stock", "--isl", "64,128", "--mode", "warm",
-                             "--suffix-tokens", "16", "--runs", "2", "--warmup", "1", "--notes", "n",
-                             "--identity", id_path, "--out", out_path)
-        self.assertEqual(code, 0)
-        with open(out_path, encoding="utf-8") as f:
-            raw = json.load(f)
-        self.assertEqual(set(raw), {"schema", "identity", "label", "notes", "started_utc", "finished_utc", "model",
-                                    "isls", "mode", "suffix_tokens", "runs", "seed", "token_id_range", "warmup",
-                                    "legs", "results"})
-        self.assertEqual((raw["schema"], raw["mode"], raw["legs"], raw["isls"], raw["suffix_tokens"]),
-                         ("autokernel-prefill-ttft.v2", "warm", ["cold", "warm"], [64, 128], 16))
-        self.assertEqual(raw["identity"], identity())
-        self.assertEqual(set(raw["results"]), {"64", "128"})
-        for isl in (64, 128):
-            entry = raw["results"][str(isl)]
-            self.assertEqual(set(entry), {"runs", "summary"})
-            self.assertEqual([run["run"] for run in entry["runs"]], [1, 2])  # the warmup run is not kept
-            for run in entry["runs"]:
-                self.assertEqual(set(run), {"run", "timed", "cold", "warm"})
-                self.assertIs(run["timed"], True)
+        with tempfile.TemporaryDirectory() as folder:
+            out_path, id_path = os.path.join(folder, "r.json"), os.path.join(folder, "id.json")
+            with open(id_path, "w", encoding="utf-8") as f:
+                json.dump(identity(), f)
+            code, _ = run_server(FakeServer(), "--label", "stock", "--isl", "64,128", "--mode", "warm",
+                                 "--suffix-tokens", "16", "--runs", "2", "--warmup", "1", "--notes", "n",
+                                 "--identity", id_path, "--out", out_path)
+            self.assertEqual(code, 0)
+            with open(out_path, encoding="utf-8") as f:
+                raw = json.load(f)
+            self.assertEqual(set(raw), {"schema", "identity", "label", "notes", "started_utc", "finished_utc", "model",
+                                        "isls", "mode", "suffix_tokens", "runs", "seed", "token_id_range", "warmup",
+                                        "legs", "results"})
+            self.assertEqual((raw["schema"], raw["mode"], raw["legs"], raw["isls"], raw["suffix_tokens"]),
+                             ("autokernel-prefill-ttft.v2", "warm", ["cold", "warm"], [64, 128], 16))
+            self.assertEqual(raw["identity"], identity())
+            self.assertEqual(set(raw["results"]), {"64", "128"})
+            for isl in (64, 128):
+                entry = raw["results"][str(isl)]
+                self.assertEqual(set(entry), {"runs", "summary"})
+                self.assertEqual([run["run"] for run in entry["runs"]], [1, 2])  # the warmup run is not kept
+                for run in entry["runs"]:
+                    self.assertEqual(set(run), {"run", "timed", "cold", "warm"})
+                    self.assertIs(run["timed"], True)
+                    for name in ("cold", "warm"):
+                        rec = run[name]
+                        self.assertEqual(set(rec), self.RECORD_KEYS)
+                        self.assertEqual((rec["requested_prompt_tokens"], rec["prompt_tokens"], rec["completion_tokens"],
+                                          rec["done_received"], rec["finish_reason"], rec["error"]),
+                                         (isl, isl, 1, True, "length", None))
+                        self.assertGreater(rec["ttft_s"], 0)
+                        self.assertGreaterEqual(rec["total_s"], rec["ttft_s"])
+                    self.assertEqual((run["cold"]["cached_tokens"], run["warm"]["cached_tokens"]), (0, isl - 16))
+                summary = entry["summary"]
+                self.assertEqual(set(summary), {"cold", "warm", "warm_speedup_p50"})
                 for name in ("cold", "warm"):
-                    rec = run[name]
-                    self.assertEqual(set(rec), self.RECORD_KEYS)
-                    self.assertEqual((rec["requested_prompt_tokens"], rec["prompt_tokens"], rec["completion_tokens"],
-                                      rec["done_received"], rec["finish_reason"], rec["error"]),
-                                     (isl, isl, 1, True, "length", None))
-                    self.assertGreater(rec["ttft_s"], 0)
-                    self.assertGreaterEqual(rec["total_s"], rec["ttft_s"])
-                self.assertEqual((run["cold"]["cached_tokens"], run["warm"]["cached_tokens"]), (0, isl - 16))
-            summary = entry["summary"]
-            self.assertEqual(set(summary), {"cold", "warm", "warm_speedup_p50"})
-            for name in ("cold", "warm"):
-                self.assertEqual(set(summary[name]), self.LEG_KEYS)
-                self.assertEqual(summary[name]["valid_runs"], 2)
-            self.assertAlmostEqual(summary["warm_speedup_p50"], ttft(isl) / ttft(16))
-        with open(out_path + ".log", encoding="utf-8") as f:
-            log = [json.loads(line) for line in f]
-        self.assertEqual(len(log), 2 * 3 * 2)  # two ISLs x (one warmup + two timed runs) x two requests
-        self.assertEqual({(r["leg"], r["timed"]) for r in log}, {("cold", False), ("warm", False),
-                                                                 ("cold", True), ("warm", True)})
-        self.assertIsNotNone(pt.load(out_path))
+                    self.assertEqual(set(summary[name]), self.LEG_KEYS)
+                    self.assertEqual(summary[name]["valid_runs"], 2)
+                self.assertAlmostEqual(summary["warm_speedup_p50"], ttft(isl) / ttft(16))
+            with open(out_path + ".log", encoding="utf-8") as f:
+                log = [json.loads(line) for line in f]
+            self.assertEqual(len(log), 2 * 3 * 2)  # two ISLs x (one warmup + two timed runs) x two requests
+            self.assertEqual({(r["leg"], r["timed"]) for r in log}, {("cold", False), ("warm", False),
+                                                                     ("cold", True), ("warm", True)})
+            self.assertIsNotNone(pt.load(out_path))
 
     def test_load_refuses_other_schemas_and_missing_legs(self):
         good = doc("a", 2.0, identity(), warm=0.5)
@@ -383,9 +390,10 @@ class SchemaTests(unittest.TestCase):
         del no_warm["results"]["64"]["summary"]["warm"]
         bad_p50 = json.loads(json.dumps(good))
         bad_p50["results"]["64"]["summary"]["warm"]["ttft_s_p50"] = 0
-        paths = write_files(good, old, no_warm, bad_p50)
-        self.assertIsNotNone(pt.load(paths[0]))
-        self.assertEqual([pt.load(p) for p in paths[1:]], [None, None, None])
+        with tempfile.TemporaryDirectory() as folder:
+            paths = write_files(good, old, no_warm, bad_p50, folder=folder)
+            self.assertIsNotNone(pt.load(paths[0]))
+            self.assertEqual([pt.load(p) for p in paths[1:]], [None, None, None])
 
 
 if __name__ == "__main__":
